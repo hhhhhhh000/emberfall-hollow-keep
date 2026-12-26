@@ -10,6 +10,14 @@ Clear two randomized nine-room floors. Follow the purple diamond to the Sentinel
 
 Watch for dotted red lines. Seers and bosses lock their aim before firing, giving you time to sidestep. The Warden widens its volley below half health. Flickering amber and blue braziers distinguish the floors. All cues are visual and the game is silent.
 
+## Features
+
+- Two procedural floors with connected stone chambers, pillars, spike traps and animated torchlight
+- Fog of war and a minimap with visible enemies and a boss marker
+- Directional sword swings, mana-powered bolts and telegraphed ranged attacks
+- Skeletons, slimes, goblins, seers and two boss encounters
+- Glowing loot, inventory slots, experience levels and floating damage numbers
+
 ## Controls
 
 | Input | Action |
