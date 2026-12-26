@@ -1,1033 +1,621 @@
 <!doctype html>
 <html lang="en">
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Emberfall • The Hollow Keep</title>
-  <style>
-    * {
-      margin: 0;
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Emberfall — The Hollow Keep</title>
+<style>
+body {margin:0; background:#080915; overflow:hidden}
+canvas {display:block; cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas aria-label="Emberfall. Enter to start. Move with WASD, aim with mouse, slash with J, cast with K."></canvas>
+<script>
+"use strict";
+const screenCanvas=document.querySelector("canvas"), ctx=screenCanvas.getContext("2d");
+const TAU=Math.PI*2, tile=48, gold="#ffcb72", cream="#fff2ce", ice="#65ebff", dark="#100e20";
+const pick=list=>list[Math.floor(Math.random()*list.length)];
+const distance=(a,b)=>Math.hypot(b.x-a.x,b.y-a.y);
+const angle=(a,b)=>Math.atan2(b.y-a.y,b.x-a.x);
+const index=(x,y)=>x+100*y;
+const grid=x=>Math.round(x/tile);
+const key=p=>index(grid(p.x),grid(p.y));
+const point=(x,y)=>({x:x*tile,y:y*tile});
+const held=new Set(), taps=new Set();
+let width,height,scale,hero,depth,phase,terrain,columns,rooms,known,light,route;
+let monsters,loot,missiles,sparks,traps,warden,inventory=true,aim=-.45;
+let now=0,tick=0,notice="",expiry=0,last=0;
+function resize(){
+  scale=Math.min(innerWidth/1200,innerHeight/740);
+  width=innerWidth/scale;
+  height=innerHeight/scale;
+  screenCanvas.width=innerWidth;
+  screenCanvas.height=innerHeight;
+  ctx.setTransform(scale,0,0,scale,0,0);
+}
+resize();
+window.onresize=resize;
+
+const stats={
+  skeleton:[42,78,10], ooze:[34,54,8], raider:[56,102,12],
+  seer:[45,74,9], sentinel:[245,62,16], warden:[510,82,20]
+};
+function populate(kind,x,y){
+  const [life,speed,hit]=stats[kind];
+  const max=life+(depth-1)*16;
+  const enemy={...point(x,y),kind,max,hp:max,speed,hit,ready:.5,wind:0,flash:0};
+  monsters.push(enemy);
+  return enemy;
+}
+function chamber(x,y){
+  const w=x||y?pick([6,7,8]):10, h=x||y?pick([4,5]):5;
+  rooms.push({x,y,w,h});
+  for(let i=x-w;i<=x+w;i++)
+    for(let j=y-h;j<=y+h;j++) terrain.add(index(i,j));
+  for(const sx of [-1,1]) for(const sy of [-1,1]){
+    columns.set(index(x+sx*(w-3),y+sy*(h-2)),point(x+sx*(w-3),y+sy*(h-2)));
+    traps.push(point(x+sx*(w-1),y+sy*2));
+  }
+}
+function corridor(a,b){
+  const dx=Math.sign(b.x-a.x),dy=Math.sign(b.y-a.y);
+  for(let n=0;n<=Math.abs(b.x-a.x)+Math.abs(b.y-a.y);n++)
+    for(let side=-1;side<=1;side++)
+      terrain.add(index(a.x+n*dx+side*dy,a.y+n*dy+side*dx));
+}
+function descend(level){
+  depth=level;
+  terrain=new Set();
+  columns=new Map();
+  known=new Set();
+  rooms=[]; monsters=[]; loot=[]; missiles=[]; sparks=[]; traps=[];
+  tick=expiry=0;
+  Object.assign(hero,{x:0,y:0,hp:hero.max,mp:60,immune:0,cast:0,cut:0});
+  for(const y of [-17,0,17]) for(const x of [-25,0,25]) chamber(x,y);
+  const corners=rooms.filter(r=>r.x&&r.y);
+  const goal=pick(corners);
+  for(const r of rooms){
+    if(!r.x&&!r.y) continue;
+    if(!r.x||!r.y) corridor(rooms[4],r);
+    else {
+      const links=rooms.filter(s=>(s.x===r.x&&!s.y)||(s.y===r.y&&!s.x));
+      corridor(r,pick(links));
+      if(Math.random()<.45) links.forEach(s=>corridor(r,s));
     }
-    body {
-      background: #090812;
-      overflow: hidden;
+    if(r===goal) warden=populate(level===1?"sentinel":"warden",r.x,r.y);
+    else populate(pick(["raider","skeleton","seer"]),r.x,r.y);
+    populate("skeleton",r.x-2,r.y+1);
+    populate(level===2?"seer":"ooze",r.x+2,r.y-1);
+    loot.push({...point(r.x-2,r.y-2),kind:pick(["blade","coin"])},
+              {...point(r.x+2,r.y+2),kind:"flask"});
+  }
+  populate("skeleton",-4,-1);
+  populate("raider",4,-2);
+  populate("ooze",3.6,1.8);
+  populate("seer",-5,2);
+  if(level===2) populate("seer",6,1);
+  for(const [kind,x,y] of [["coin",-3,1.4],["blade",-2,-2.3],["flask",2,-1],["coin",5,.2]])
+    loot.push({...point(x,y),kind});
+  explore();
+}
+function restart(){
+  hero={kind:"knight",max:100,power:22,rank:1,kills:0,coins:0,flasks:2};
+  inventory=true;
+  phase="intro";
+  descend(1);
+}
+const free=(x,y)=>terrain.has(index(x,y))&&!columns.has(index(x,y));
+function sight(a,b){
+  const steps=Math.ceil(distance(a,b)/14);
+  for(let i=1;i<steps;i++){
+    const x=grid(a.x+(b.x-a.x)*i/steps),y=grid(a.y+(b.y-a.y)*i/steps);
+    if(!free(x,y)) return false;
+  }
+  return true;
+}
+function explore(){
+  const x=grid(hero.x),y=grid(hero.y);
+  light=new Set();
+  route=new Map([[key(hero),hero]]);
+  const queue=[[x,y]];
+  for(const [i,j] of queue){
+    for(const [u,v] of [[i+1,j],[i-1,j],[i,j+1],[i,j-1]]){
+      const k=index(u,v);
+      if(route.has(k)||!free(u,v)) continue;
+      route.set(k,point(i,j));
+      queue.push([u,v]);
     }
-    canvas {
-      display: block;
-      cursor: crosshair;
+  }
+  for(let ray=0;ray<320;ray++){
+    const a=ray*TAU/320;
+    for(let r=0;r<570;r+=10){
+      const i=grid(hero.x+r*Math.cos(a)),j=grid(hero.y+r*Math.sin(a));
+      light.add(index(i,j));
+      known.add(index(i,j));
+      if(!free(i,j)) break;
     }
-  </style>
-  <canvas aria-label="Emberfall dungeon crawler"></canvas>
-  <script>
-    "use strict";
-    const canvas = document.querySelector("canvas"),
-      c = canvas.getContext("2d"),
-      T = 50,
-      pi = Math.PI,
-      tau = 2 * pi;
-    let W,
-      H,
-      zoom,
-      time = 0,
-      clock = 0,
-      mode,
-      hero,
-      rooms,
-      floor,
-      posts,
-      lamps,
-      spikes,
-      mobs,
-      items,
-      shots,
-      fx,
-      seen,
-      visible,
-      path,
-      camX,
-      camY,
-      inventory,
-      notice,
-      ttl,
-      aim,
-      slash,
-      flash;
-    const keys = {},
-      id = (x, y) => x + "," + y,
-      cell = (x) => Math.round(x / T),
-      at = (a) => id(cell(a.x), cell(a.y)),
-      dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y),
-      rand = (n) => Math.floor(Math.random() * n),
-      dirs = [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ];
-    function resize() {
-      zoom = Math.min(innerWidth / 1150, innerHeight / 700);
-      W = innerWidth / zoom;
-      H = innerHeight / zoom;
-      canvas.width = innerWidth;
-      canvas.height = innerHeight;
-      c.setTransform(zoom, 0, 0, zoom, 0, 0);
+  }
+}
+function walk(p,dir,length){
+  const fits=(x,y)=>[-13,13].every(i=>[-13,13].every(j=>free(grid(x+i),grid(y+j))));
+  const x=p.x+length*Math.cos(dir),y=p.y+length*Math.sin(dir);
+  if(fits(x,p.y)) p.x=x;
+  if(fits(p.x,y)) p.y=y;
+}
+function announce(text){
+  notice=text;
+  expiry=tick+1.8;
+}
+function nearby(){
+  return loot.filter(o=>distance(hero,o)<68&&sight(hero,o))
+    .sort((a,b)=>distance(hero,a)-distance(hero,b))[0];
+}
+const names={blade:"Blade  +5 ATK",flask:"Healing potion",coin:"12 gold"};
+function take(){
+  const o=nearby();
+  if(!o) return;
+  if(o.kind==="blade") hero.power+=5;
+  if(o.kind==="coin") hero.coins+=12;
+  if(o.kind==="flask") hero.flasks++;
+  loot.splice(loot.indexOf(o),1);
+  announce(names[o.kind]);
+}
+function heal(){
+  if(!hero.flasks||hero.hp===hero.max) return;
+  hero.flasks--;
+  const gain=Math.min(45,hero.max-hero.hp);
+  hero.hp+=gain;
+  scatter(hero,"#75ffad","+"+gain);
+}
+function scatter(p,color,text){
+  for(let i=0;i<10;i++)
+    sparks.push({x:p.x,y:p.y,vx:Math.random()*200-100,vy:Math.random()*180-130,color,life:.33});
+  if(text) sparks.push({x:p.x,y:p.y-32,vx:0,vy:-58,color,text,life:.72});
+}
+function harm(p,n){
+  if(phase!=="play"||p.hp<=0||p.immune>0) return;
+  p.hp=Math.max(0,p.hp-n);
+  if(p===hero) p.immune=.68;
+  else p.flash=.12;
+  scatter(p,p===hero?"#ff647b":gold,"−"+n);
+  if(p.hp) return;
+  if(p===hero) phase="dead";
+  else if(p===warden) phase=depth===1?"stairs":"won";
+  else {
+    loot.push({x:p.x,y:p.y,kind:pick(["coin","coin","blade","flask"])});
+    if(++hero.kills%4===0){
+      hero.rank++;
+      hero.max+=15;
+      hero.hp=hero.max;
+      hero.power+=4;
+      announce("Level up  ·  Health restored");
     }
-    onresize = resize;
-    resize();
-    const gold = "#efbf70",
-      ivory = "#fff1c9",
-      ink = "#100e1b",
-      aqua = "#73f4ff";
-    function box(x, y, w, h, color) {
-      c.fillStyle = color;
-      c.fillRect(x, y, w, h);
+  }
+}
+function shoot(p,dir,speed,power){
+  missiles.push({x:p.x,y:p.y,dir,speed,power,hostile:p!==hero,life:2.2});
+}
+function pursue(m,dt){
+  m.flash-=dt;
+  m.ready-=dt;
+  const d=distance(m,hero);
+  if(d>450&&!m.awake) return;
+  const visible=sight(m,hero);
+  if(!visible&&!m.awake) return;
+  m.awake=true;
+  const caster=m.kind==="seer"||m===warden;
+  if(m.wind>0){
+    m.wind-=dt;
+    if(m.wind<=0){
+      const count=m===warden?(depth===2&&m.hp<m.max/2?4:2):0;
+      for(let i=-count;i<=count;i++)
+        shoot(m,m.lock+i*.22,m===warden?190:245,m.hit);
+      m.ready=m===warden?1.05:1.75;
     }
-    function edge(x, y, w, h, color, width = 1) {
-      c.strokeStyle = color;
-      c.lineWidth = width;
-      c.strokeRect(x, y, w, h);
+    return;
+  }
+  if(visible&&d<44) harm(hero,m.hit);
+  if(caster&&visible&&d<405&&m.ready<=0){
+    m.lock=angle(m,hero);
+    m.wind=m===warden?.56:.74;
+    return;
+  }
+  const target=visible?hero:route.get(key(m));
+  if(target&&d>33&&(!visible||m.kind!=="seer"||d>230))
+    walk(m,angle(m,target),m.speed*dt);
+  for(const other of monsters)
+    if(other!==m&&distance(other,m)<39) walk(m,angle(other,m),42*dt);
+}
+const pressing=(...codes)=>codes.some(code=>held.has(code)||taps.has(code));
+function update(dt){
+  const h=hero;
+  tick+=dt;
+  h.cut-=dt; h.cast-=dt; h.immune-=dt;
+  h.mp=Math.min(60,h.mp+dt*6);
+  const dx=pressing("KeyD","ArrowRight")-pressing("KeyA","ArrowLeft");
+  const dy=pressing("KeyS","ArrowDown")-pressing("KeyW","ArrowUp");
+  const before=key(h);
+  if(dx||dy) walk(h,Math.atan2(dy,dx),215*dt);
+  if(before!==key(h)) explore();
+  if(taps.has("KeyE")) take();
+  if(taps.has("KeyQ")) heal();
+  if(taps.has("KeyI")) inventory=!inventory;
+  if(pressing("KeyJ","mouse")&&h.cut<=0){
+    h.cut=.34;
+    h.swing=aim;
+    for(const m of monsters){
+      const d=distance(h,m);
+      if(d<110&&sight(h,m)&&(d<45||Math.cos(angle(h,m)-aim)>.1)) harm(m,h.power);
     }
-    function line(points, color, width = 2, fill = false) {
-      c.beginPath();
-      for (let i = 0; i < points.length; i += 2) c.lineTo(points[i], points[i + 1]);
-      if (fill) {
-        c.fillStyle = color;
-        c.fill();
-      } else {
-        c.strokeStyle = color;
-        c.lineWidth = width;
-        c.stroke();
-      }
+  }
+  if(pressing("KeyK","Space")&&h.cast<=0&&h.mp>=15){
+    shoot(h,aim,480,48);
+    h.mp-=15;
+    h.cast=.45;
+  }
+  taps.clear();
+  for(const m of monsters) if(m.hp>0) pursue(m,dt);
+  for(const b of missiles){
+    b.life-=dt;
+    b.x+=Math.cos(b.dir)*dt*b.speed;
+    b.y+=Math.sin(b.dir)*dt*b.speed;
+    if(!free(grid(b.x),grid(b.y))) b.life=0;
+    else {
+      const victim=(b.hostile?[h]:monsters).find(p=>p.hp&&distance(p,b)<26);
+      if(victim){ harm(victim,b.power); b.life=0; }
     }
-    function ring(x, y, r, color, width = 2) {
-      c.beginPath();
-      c.arc(x, y, r, 0, tau);
-      c.strokeStyle = color;
-      c.lineWidth = width;
-      c.stroke();
+    if(b.life<=0) scatter(b,b.hostile?"#ef87ff":ice);
+  }
+  if(tick%2.5>1.65&&traps.some(t=>key(t)===key(h))) harm(h,12);
+  for(const s of sparks){
+    s.life-=dt;
+    s.x+=s.vx*dt;
+    s.y+=s.vy*dt;
+  }
+  sparks=sparks.filter(s=>s.life>0);
+  missiles=missiles.filter(b=>b.life>0);
+  monsters=monsters.filter(m=>m.hp>0);
+}
+
+// Pixel patterns use a shared metal, cloth and highlight palette.
+const patterns={
+ knight:[
+ "..rrr........","...rrrr......",".....r.......","...sswwws....",
+ "..sswwwsss...","..sbbbbbbg...","..sbiibbig..w","...sssggs...w",
+ ".rrrgggrrr.ws",".rssrrrsss.sw","rrgsbbbsgggg.","rrrsgggs..g..",
+ "rrsssbsss....","..bb...bb....","..ss...ss...."],
+ skeleton:[
+ "..wwws..",".wwwws..",".wbbwbb.","..wwww..","...ww...",
+ "wswwwwsw","w.bwwb.w","w.wwws.w","...ws...","..w..w..",".ss..ss."],
+ raider:[
+ "...rrr....","..rrrrr...","g.aaaaa..g",".aaabaaag.",".abybbyba.",
+ "..aawwa..w","...ggg...s",".aarrraa.s","a.bgggb.ag","..rrbrr...",
+ "..ab.ba...","..bb.bb..."],
+ ooze:["...aaaa...",".aaaaaaag.","aaiiaaaaag","aabbaabbag","aaggggggga",".gggggggg."],
+ seer:["....p....","...ppp...","..plppp..",".ppbbbpp.","ppbiiibpp",
+ ".ppbbbpp.","..pplpp..",".ppplppp.","pp.plp.pp","p...p...p"],
+ warden:["g....g....g","gg..ggg..gg",".ggggggggg.",".spbbbbbps.",".ssrrbrrss.",
+ "..ssbbbss..","pppssgssppp","sppppgpppps","gsbpgwgpbsg","gsbppgppbsg",
+ "..ggggggg..",".ppssbsspp.","pp.ss.ss.pp","..bbb.bbb.."],
+ flask:["..gg..","..ww..","..ss..",".wrrr.","wrrrrr","rwrrrr","rrrrrr",".rrrr."],
+ blade:["......w",".....ww","....ws.","g..ws..",".gws...","..g....",".b.g...","g......"],
+ coin:[".ggg.","gyyyg","gywyg","gyyyg",".ggg."],
+ bolt:["...ii","..ii.",".ii..","iiiii","..ii.",".ii..","ii..."]
+};
+const palette={r:"#fa4256",s:"#93a8ca",w:"#fffbed",b:"#18162a",g:"#c28539",
+  y:"#ffdf5e",a:"#86d852",p:"#9045e9",l:"#e1a2ff",i:ice};
+function rect(x,y,w,h,col){
+  ctx.fillStyle=col;
+  ctx.fillRect(x,y,w,h);
+}
+function border(x,y,w,h,col){
+  ctx.strokeStyle=col;
+  ctx.lineWidth=1;
+  ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+}
+function text(str,x,y,size,color=cream,font="monospace",align="center"){
+  ctx.font="bold "+size+"px "+font;
+  ctx.textAlign=align;
+  ctx.fillStyle=color;
+  ctx.fillText(str,x,y);
+}
+function arc(x,y,r,col,line=2,start=0,end=TAU){
+  ctx.beginPath();
+  ctx.arc(x,y,r,start,end);
+  ctx.strokeStyle=col;
+  ctx.lineWidth=line;
+  ctx.stroke();
+}
+function halo(x,y,r,color){
+  const g=ctx.createRadialGradient(x,y,0,x,y,r);
+  g.addColorStop(0,color);
+  g.addColorStop(1,color.slice(0,7)+"00");
+  rect(x-r,y-r,2*r,2*r,g);
+}
+function gem(x,y,r,col){
+  ctx.save();
+  ctx.translate(x,y);
+  ctx.rotate(Math.PI/4);
+  rect(-r,-r,2*r,2*r,col);
+  ctx.restore();
+}
+function icon(kind,x,y,z,flash=false){
+  const rows=patterns[kind==="sentinel"?"warden":kind];
+  const left=Math.round(x-rows[0].length*z/2),top=Math.round(y-rows.length*z/2);
+  for(const outline of [true,false]) rows.forEach((row,j)=>{
+    for(let i=0;i<row.length;i++){
+      const code=row[i];
+      if(code===".") continue;
+      const tint=kind==="sentinel"&&code==="p"?gold:palette[code];
+      const u=left+i*z,v=top+j*z;
+      if(outline) rect(u-2,v-2,z+4,z+4,"#090918");
+      else rect(u,v,z,z,flash?"#ffffff":tint);
     }
-    function glow(x, y, r, color) {
-      let g = c.createRadialGradient(x, y, 0, x, y, r);
-      g.addColorStop(0, color);
-      g.addColorStop(1, color.slice(0, 7) + "00");
-      box(x - r, y - r, 2 * r, 2 * r, g);
+  });
+}
+function masonry(i,j){
+  const k=index(i,j),x=i*tile-24,y=j*tile-24;
+  if(!known.has(k)) return;
+  const n=Math.abs(Math.floor(9031*Math.sin(i*32+j*81)));
+  const shades=depth===1?["#383549","#40394c","#373347","#433c50"]:["#22354b","#283d55","#273449","#313950"];
+  rect(x,y,48,48,"#19172a");
+  if(terrain.has(k)){
+    rect(x+1,y+1,46,46,shades[n%4]);
+    rect(x+2,y+1,43,2,"#ffffff12");
+    rect(x+2,y+44,44,3,"#09051b47");
+    for(let a=1;a<5;a++) rect(x+4+n*a%37,y+4+n*(a+2)%37,2+a,2,"#100a273d");
+    if(n%8===0) for(let a=0;a<5;a++) rect(x+11+a*3,y+a*4,4,5,"#231e34");
+  }else{
+    for(let a=0;a<3;a++){
+      const v=y+a*16;
+      rect(x+1,v+1,46,13,["#575169","#39364f","#29263c"][a]);
+      rect(x+(a===1?11:34),v,3,15,dark);
+      rect(x+2,v+1,44,2,"#ffffff21");
     }
-    function label(str, x, y, size, color = ivory, font = "monospace", align = "center") {
-      c.font = "bold " + size + "px " + font;
-      c.textAlign = align;
-      c.fillStyle = color;
-      c.fillText(str, x, y);
+  }
+  if(!light.has(k)) rect(x,y,48,48,"#0a0915c9");
+}
+function brazier(p){
+  const {x,y}=p,beat=now*8+x+y;
+  const fire=depth===1?"#ff762a":"#42baff";
+  halo(x,y-18,215+12*Math.sin(beat),fire+"69");
+  rect(x-26,y-47,52,71,dark);
+  for(let i=0;i<4;i++){
+    const w=i===0||i===3?24:19;
+    rect(x-w,y-45+i*17,w*2,15,"#62546a");
+    rect(x-w,y-45+i*17,w*2,3,"#938191");
+    rect(x+w-9,y-42+i*17,9,12,"#342b44");
+  }
+  rect(x-16,y-24,32,9,"#d68a43");
+  rect(x-10,y-15,20,5,"#6c3734");
+  halo(x,y-39,83,fire+"e5");
+  for(let i=-2;i<=2;i++){
+    const h=28-7*Math.abs(i)+5*Math.sin(beat+i*4);
+    rect(x+i*5-2,y-24-h,5,h,fire);
+  }
+  gem(x,y-33,7,depth===1?"#ffeb7e":ice);
+  for(let i=0;i<7;i++){
+    const rise=(now*40+i*13)%87;
+    rect(x+11*Math.sin(beat*.3+i*7),y-41-rise,3,3,cream);
+  }
+}
+function actor(p){
+  const {x,y}=p,boss=p===warden,me=p===hero;
+  const bob=Math.sin(now*4+x)*3;
+  ctx.fillStyle="#090519aa";
+  ctx.beginPath();
+  ctx.ellipse(x,y+21,boss?40:24,8,0,0,TAU);
+  ctx.fill();
+  if(me){
+    arc(x,y+1,40,"#ffd88a65");
+    arc(x,y,49,gold,3,aim-.17,aim+.17);
+    if(hero.cut>.11){
+      const a=hero.swing;
+      arc(x,y,98,"#ffd5746b",19,a-1.42,a+1.42);
+      arc(x,y,106,cream,4,a-1.42,a+1.42);
     }
-    function diamond(x, y, r, color) {
-      line([x, y - r, x + r, y, x, y + r, x - r, y], color, 1, true);
+  }
+  if(p.wind>0){
+    ctx.save();
+    ctx.translate(x,y);
+    ctx.rotate(p.lock);
+    const count=boss?(depth===2&&p.hp<p.max/2?4:2):0;
+    for(let i=-count;i<=count;i++){
+      ctx.save();
+      ctx.rotate(i*.22);
+      for(let j=30;j<430;j+=15) rect(j,-1,10,2,"#ff7798aa");
+      ctx.restore();
     }
-    // Hand-drawn indexed pixel sprites. Outline the silhouette before painting highlights.
-    const palette = {
-      k: "#171325",
-      w: "#fff6dc",
-      s: "#b2c0d2",
-      d: "#627092",
-      b: "#304674",
-      a: "#53eaff",
-      u: "#1885eb",
-      B: "#2541a2",
-      r: "#ec3743",
-      R: "#8a203c",
-      o: "#ff922f",
-      y: "#ffda55",
-      g: "#82cf51",
-      G: "#357346",
-      l: "#c5ff70",
-      p: "#ba79ff",
-      P: "#6631a9",
-      n: "#975333",
-      t: "#eab679",
-    };
-    const art = {
-      knight: [
-        "...uuuaa....",
-        "..uBuuuua...",
-        "..B..uu.....",
-        "....sssss...",
-        "...swwwsss..",
-        "..dswwysssd.",
-        "..dsssysssd.",
-        "..dkkkykkkd.",
-        "..dkaaykaad.",
-        "..bdssyssdb.",
-        "...bdssddb..",
-        ".uBBuyyuuBd.",
-        "uBdswssssdsd",
-        "BBbddssddbdd",
-        "Bbdknyynkdb.",
-        "Bbbddbbddbb.",
-        "..dsd..dsd..",
-      ],
-      bone: [
-        "...sssss...",
-        "..swwwwws..",
-        "..swwwwws..",
-        "..skkwkks..",
-        "..srkkkrs..",
-        "...swkws...",
-        "...swsws...",
-        ".d..dsd..d.",
-        "swsswswssws",
-        "ds.swdws.sd",
-        ".s..sss..s.",
-        ".s.swdws.s.",
-        "ds..ddd..sd",
-        "...s...s...",
-        "..ws...sw..",
-      ],
-      gob: [
-        ".....GGg.....",
-        "...GggggG....",
-        "g.GggllggG..g",
-        "ggggggggggggG",
-        "GtgkkgggkkgtG",
-        ".GgyyGggyygG.",
-        "..GgggggggG..",
-        "...GwkkkwG...",
-        "..nnRRrrnnn..",
-        ".ggntnnntngg.",
-        ".GG.nnynn.GG.",
-        "...GnnnnnG...",
-        "..GG.....GG..",
-      ],
-      slime: [
-        "....gggg....",
-        "..ggllllgg..",
-        ".gllwllgggg.",
-        ".glwggggggG.",
-        "gggggggggggG",
-        "ggkkggggkkgG",
-        "ggkkggggkkgG",
-        "GggggkkgggGG",
-        ".GGggggggGG.",
-      ],
-      boss: [
-        "y....y....y",
-        "oy..oyo..yo",
-        "oyyyryyyyyo",
-        ".PPpppppPP.",
-        ".PpkkkkkpP.",
-        ".PkrrkrrkP.",
-        ".PkookookP.",
-        ".PPkkkkkPP.",
-        "pyPPprpPPyp",
-        "pPpyyyyyypPp",
-        "PPPPPrPPPPP",
-        "PpPPpypPPpP",
-        "ppPpppppPpp",
-        "p.Pp.P.pP.p",
-      ],
-      sword: [
-        ".........aw",
-        "........aws",
-        ".......awsd",
-        "......awsd.",
-        ".....awsd..",
-        "y...awsd...",
-        ".y.awsd....",
-        "..ywsd.....",
-        "...yy......",
-        "..n..y.....",
-        ".n....y....",
-        "y..........",
-      ],
-      potion: [
-        "...nnn...",
-        "..swwws..",
-        "...sws...",
-        "..swwws..",
-        ".srrrrrs.",
-        "swrrrrrrs",
-        "sworrRrrs",
-        "srrrRRRRs",
-        ".sRRRRRs.",
-        "..sssss..",
-      ],
-      coin: ["..ooo..", ".oyyyo.", "oywwyyo", "oywyoyo", "oyyyoyo", ".oyyyo.", "..ooo.."],
-      spell: [
-        "....a...",
-        "...au...",
-        "..aau.a.",
-        "a.awuau.",
-        "uawwwauu",
-        "uawwaauB",
-        "BuaauuB.",
-        ".BBuBB..",
-      ],
-    };
-    function sprite(name, x, y, z) {
-      const rows = art[name],
-        left = Math.round(x - (rows[0].length * z) / 2),
-        top = Math.round(y - (rows.length * z) / 2);
-      for (let pass = 0; pass < 2; pass++)
-        rows.forEach((row, j) => {
-          for (let i = 0; i < row.length; i++) {
-            let col = palette[row[i]];
-            if (col) {
-              let m = pass ? 0 : 2;
-              box(left + i * z - m, top + j * z - m, z + 2 * m, z + 2 * m, pass ? col : "#0c0916");
-            }
-          }
-        });
+    ctx.restore();
+    halo(x,y,72,"#ff369abb");
+  }
+  icon(p.kind,x,y+bob-(boss?24:me?9:p.kind==="ooze"?0:6),boss?7:me?5:5,p.flash>0||p.immune>.53);
+  if(!me){
+    const w=boss?124:46,top=y-(boss?88:47);
+    rect(x-w/2-2,top-2,w+4,9,dark);
+    rect(x-w/2,top,w*p.hp/p.max,5,"#ff5366");
+    if(boss) text(p.kind.toUpperCase(),x,top-8,15,gold);
+  }
+}
+function dungeon(){
+  rect(0,0,width,height,"#090918");
+  ctx.save();
+  ctx.translate(Math.round(width/2-hero.x),Math.round(height/2-hero.y));
+  const x=grid(hero.x),y=grid(hero.y);
+  for(let i=x-14;i<=x+14;i++)
+    for(let j=y-12;j<=y+12;j++) masonry(i,j);
+  if(light.has(0)){
+    for(const r of [76,83,115]) arc(0,0,r,"#dcab725c");
+    for(let i=0;i<16;i++) gem(99*Math.cos(i*TAU/16),99*Math.sin(i*TAU/16),4,"#efb47191");
+  }
+  for(const t of traps) if(light.has(key(t))){
+    rect(t.x-20,t.y-20,40,40,dark);
+    border(t.x-20,t.y-20,40,40,"#904951");
+    for(let i=-1;i<=1;i++) for(let j=-1;j<=1;j++){
+      const high=tick%2.5>1.65;
+      gem(t.x+i*12,t.y+j*12-(high?5:0),high?5:3,tick%2.5>1.15?"#ff4952":"#926778");
     }
-    // Randomized spanning tree across a 3 by 3 room graph.
-    function start() {
-      floor = new Set();
-      posts = new Set();
-      rooms = [];
-      lamps = [];
-      spikes = [];
-      mobs = [];
-      items = [];
-      shots = [];
-      fx = [];
-      seen = new Set();
-      hero = {
-        x: 0,
-        y: 0,
-        hp: 100,
-        max: 100,
-        mp: 60,
-        level: 1,
-        xp: 0,
-        gold: 0,
-        potions: 2,
-        power: 22,
-        cd: 0,
-        cast: 0,
-        hurt: 0,
-      };
-      queuedSlash = queuedSpell = false;
-      mode = "intro";
-      inventory = true;
-      aim = -0.4;
-      clock = ttl = slash = flash = 0;
-      const carve = (x, y) => floor.add(id(x, y));
-      for (let y = -1; y <= 1; y++)
-        for (let x = -1; x <= 1; x++) {
-          let r = { x: x * 24, y: y * 17, w: x || y ? 6 + rand(3) : 9, h: x || y ? 4 + rand(2) : 5 };
-          rooms.push(r);
-          for (let i = -r.w; i <= r.w; i++) for (let j = -r.h; j <= r.h; j++) carve(r.x + i, r.y + j);
-          for (let s of [-1, 1])
-            for (let v of [-1, 1]) {
-              let a = r.x + s * (r.w - 3),
-                b = r.y + v * (r.h - 2);
-              posts.add(id(a, b));
-              lamps.push([a, b]);
-              spikes.push([r.x + s * (r.w - 1), r.y + v * (1 + rand(2))]);
-            }
-        }
-      const tree = [rooms[4]];
-      tree[0].depth = 0;
-      while (tree.length < 9) {
-        let choices = tree.flatMap((a) =>
-          rooms
-            .filter(
-              (b) => !tree.includes(b) && Math.abs(a.x - b.x) / 24 + Math.abs(a.y - b.y) / 17 === 1,
-            )
-            .map((b) => [a, b]),
-        );
-        let [a, b] = choices[rand(choices.length)],
-          dx = Math.sign(b.x - a.x),
-          dy = Math.sign(b.y - a.y);
-        for (let i = 0; i < Math.abs(b.x - a.x) + Math.abs(b.y - a.y); i++)
-          for (let n = -1; n <= 1; n++) carve(a.x + i * dx + n * dy, a.y + i * dy + n * dx);
-        b.depth = a.depth + 1;
-        tree.push(b);
-      }
-      // Guarantee four visible exits in the starting chamber.
-      for (let i = -24; i <= 24; i++)
-        for (let j = -1; j <= 1; j++) {
-          carve(i, j);
-          if (Math.abs(i) <= 17) carve(j, i);
-        }
-      const spawn = (type, x, y) => {
-        let hp = { bone: 42, gob: 55, slime: 32, boss: 340 }[type];
-        mobs.push({ type, x: x * T, y: y * T, hp, max: hp, cd: 0, hit: 0 });
-      };
-      function drop(type, x, y) {
-        items.push({ type, x: x * T, y: y * T });
-      }
-      spawn("bone", -4, -1);
-      spawn("slime", 3.8, 1.5);
-      spawn("gob", 4, -1.8);
-      spawn("slime", -5, 2);
-      drop("coin", -2.7, 1.6);
-      drop("potion", 2.5, -1);
-      drop("sword", -2, -2.2);
-      drop("coin", 5.4, 0.2);
-      let end = tree.filter((r) => r.x && r.y).pop();
-      end.boss = true;
-      for (let r of tree.slice(1)) {
-        spawn(r.boss ? "boss" : "gob", r.x, r.y);
-        for (let s of [-1, 1]) spawn(rand(2) ? "bone" : "slime", r.x + s * 2, r.y + rand(3) - 1);
-        drop("potion", r.x + 1, r.y + 2);
-        drop(rand(2) ? "sword" : "coin", r.x - 2, r.y - 2);
-      }
-      scan();
+  }
+  for(const [k,p] of columns) if(light.has(k)) brazier(p);
+  halo(hero.x,hero.y,245,"#ffbb562d");
+  for(const o of loot) if(light.has(key(o))){
+    const color={blade:ice,flask:"#ff3158",coin:gold}[o.kind];
+    const v=o.y+4*Math.sin(now*3+o.x);
+    halo(o.x,v,52,color+"92");
+    for(let i=0;i<4;i++) gem(o.x+18*Math.sin(i*5+v),v+15-(now*21+i*13)%51,2,color);
+    icon(o.kind,o.x,v,5);
+  }
+  for(const m of [...monsters,hero].sort((a,b)=>a.y-b.y))
+    if(light.has(key(m))) actor(m);
+  for(const b of missiles){
+    halo(b.x,b.y,42,b.hostile?"#cc50ff":ice);
+    gem(b.x,b.y,7,cream);
+  }
+  for(const s of sparks){
+    if(s.text) text(s.text,s.x,s.y,20,s.color);
+    else rect(s.x,s.y,4,4,s.color);
+  }
+  ctx.restore();
+  const shade=ctx.createRadialGradient(width/2,height/2,230,width/2,height/2,690);
+  shade.addColorStop(0,"#07081700");
+  shade.addColorStop(1,"#060515ef");
+  rect(0,0,width,height,shade);
+  if(hero.immune>.54) rect(0,0,width,height,"#ff194921");
+}
+
+function panel(x,y,w,h){
+  rect(x,y,w,h,"#100f20f5");
+  border(x,y,w,h,"#cb9859");
+  border(x+4,y+4,w-8,h-8,"#584033");
+  for(const u of [x+4,x+w-4]) for(const v of [y+4,y+h-4]) gem(u,v,3,gold);
+}
+function map(){
+  const x=width-145,y=102;
+  panel(x-124,20,248,178);
+  text(depth===1?"I   •   HIGH KEEP":"II   •   DEEP VAULT",x,44,15,gold);
+  for(let i=-34;i<=34;i++) for(let j=-23;j<=23;j++){
+    const k=index(i,j);
+    if(terrain.has(k)) rect(x+i*3,y+j*2.25,3,2.3,light.has(k)?"#a28768":known.has(k)?"#685976":"#302d44");
+  }
+  const mark=(p,r,col)=>gem(x+p.x/tile*3,y+p.y/tile*2.25,r,col);
+  for(const m of monsters) if(light.has(key(m))) mark(m,2,"#ff5366");
+  mark(warden,5,"#da85ff");
+  mark(hero,4,ice);
+  text("◆ YOU",x-64,181,12,ice);
+  text("◆ "+warden.kind.toUpperCase(),x+40,181,12,"#da85ff");
+}
+function equipment(){
+  const x=width-202,y=height-188;
+  panel(x,y,180,112);
+  text("INVENTORY  [I]",x+90,y+24,14,gold);
+  ["blade","bolt","flask"].forEach((kind,i)=>{
+    const u=x+38+i*52;
+    rect(u-21,y+34,42,42,"#29273c");
+    border(u-21,y+34,42,42,"#80634c");
+    icon(kind,u,y+55,4);
+    text([hero.power+" ATK","15 MP","Q ×"+hero.flasks][i],u,y+95,12,i===1?ice:cream);
+  });
+}
+function hud(){
+  const x=width/2,y=height/2,h=hero;
+  panel(22,20,294,118);
+  icon("knight",65,68,4);
+  text("LV "+h.rank,65,119,15,gold);
+  function bar(top,name,value,max,color){
+    rect(109,top,192,21,"#302639");
+    rect(109,top,192*value/max,21,color);
+    text(name,116,top+16,14,cream,"monospace","left");
+    text(Math.floor(value)+" / "+max,292,top+16,14,cream,"monospace","right");
+  }
+  bar(35,"HP",h.hp,h.max,"#bc2545");
+  bar(62,"MP",h.mp,60,"#2159ba");
+  for(let i=0;i<4;i++) rect(109+i*48,90,45,6,i<h.kills%4?gold:"#483747");
+  text("XP "+h.kills%4*25+"%",142,119,14,gold);
+  icon("coin",235,114,3);
+  text(h.coins,273,119,15,gold);
+  map();
+  if(inventory) equipment();
+  rect(0,height-55,width,55,"#0d0c19");
+  rect(0,height-55,width,1,"#90653e");
+  let left=x-546;
+  for(const [input,action] of [["WASD / ↑←↓→","Move"],["Mouse","Aim"],["LMB / J","Slash"],["K / Space","Bolt"],["E","Take"],["Q","Heal"],["I","Inventory"]]){
+    const w=input.length*9+18;
+    rect(left,height-40,w,26,"#302738");
+    border(left,height-40,w,26,"#8f714b");
+    text(input,left+w/2,height-22,14,gold);
+    text(action,left+w+10,height-22,15,cream,"monospace","left");
+    left+=w+action.length*9+36;
+  }
+  if(phase==="play"){
+    panel(x-158,22,316,44);
+    text("Defeat the "+(depth===1?"Sentinel":"Warden"),x,51,20,gold,"Georgia");
+    const o=nearby();
+    if(o||expiry>tick){
+      panel(x-165,height-118,330,42);
+      text(o?"[E] Take "+names[o.kind]:notice,x,height-91,16);
     }
-    function open(x, y) {
-      return floor.has(id(x, y)) && !posts.has(id(x, y));
-    }
-    function clear(a, b, reveal = false) {
-      let steps = Math.ceil(dist(a, b) / 16);
-      for (let i = 1; i < steps; i++) {
-        let x = cell(a.x + ((b.x - a.x) * i) / steps),
-          y = cell(a.y + ((b.y - a.y) * i) / steps);
-        if (reveal && x === cell(b.x) && y === cell(b.y)) return true;
-        if (!open(x, y)) return false;
-      }
-      return true;
-    }
-    // Shared breadth-first flow field and raycast visibility.
-    function scan() {
-      let X = cell(hero.x),
-        Y = cell(hero.y),
-        q = [[X, Y]];
-      path = new Map([[at(hero), hero]]);
-      visible = new Set();
-      for (let i = 0; i < q.length; i++) {
-        let [x, y] = q[i];
-        if (Math.abs(x - X) + Math.abs(y - Y) > 18) continue;
-        for (let [a, b] of dirs) {
-          let k = id(x + a, y + b);
-          if (open(x + a, y + b) && !path.has(k)) {
-            path.set(k, { x: x * T, y: y * T });
-            q.push([x + a, y + b]);
-          }
-        }
-      }
-      for (let x = X - 12; x <= X + 12; x++)
-        for (let y = Y - 12; y <= Y + 12; y++) {
-          if (Math.hypot(x - X, y - Y) < 12 && clear(hero, { x: x * T, y: y * T }, true)) {
-            visible.add(id(x, y));
-            seen.add(id(x, y));
-          }
-        }
-    }
-    function move(a, x, y) {
-      for (let axis of ["x", "y"]) {
-        let old = a[axis];
-        a[axis] += axis === "x" ? x : y;
-        for (let i of [-13, 13])
-          for (let j of [-13, 13]) if (!open(cell(a.x + i), cell(a.y + j))) a[axis] = old;
-      }
-    }
-    function burst(a, color, n = 12, text = "") {
-      for (let i = 0; i < n; i++)
-        fx.push({
-          x: a.x,
-          y: a.y,
-          vx: rand(260) - 130,
-          vy: rand(260) - 160,
-          color,
-          life: 0.2 + Math.random() * 0.35,
-        });
-      if (text) fx.push({ x: a.x, y: a.y - 30, vx: 0, vy: -55, color, life: 0.8, text });
-    }
-    function message(s) {
-      notice = s;
-      ttl = 2;
-    }
-    function damage(a, n) {
-      if (mode !== "play") return;
-      if (a === hero) {
-        if (a.hurt > 0) return;
-        a.hurt = 0.65;
-        flash = 0.22;
-        burst(a, "#ff5660", 12, "−" + n);
-      } else {
-        a.hit = 0.14;
-        burst(a, gold, 10, n);
-      }
-      a.hp -= n;
-      if (a.hp > 0) return;
-      if (a === hero) {
-        mode = "dead";
-        return;
-      }
-      if (a.type === "boss") {
-        mode = "won";
-        return;
-      }
-      items.push({ x: a.x, y: a.y, type: ["coin", "coin", "potion", "sword"][rand(4)] });
-      hero.xp += 25;
-      if (hero.xp >= 100) {
-        hero.level++;
-        hero.xp = 0;
-        hero.max += 15;
-        hero.hp = hero.max;
-        hero.power += 4;
-        message("Level up!   Vitality restored");
-        burst(hero, aqua, 40);
-      }
-    }
-    function nearest() {
-      return items.find((a) => dist(a, hero) < 66 && clear(hero, a));
-    }
-    function pickup() {
-      let a = nearest();
-      if (!a) return message("Move closer to loot");
-      items.splice(items.indexOf(a), 1);
-      if (a.type === "potion") {
-        hero.potions++;
-        message("+1 Healing potion");
-      }
-      if (a.type === "coin") {
-        hero.gold += 15;
-        message("+15 Gold");
-      }
-      if (a.type === "sword") {
-        hero.power += 5;
-        message("Blade upgraded   +5 attack");
-      }
-      burst(a, gold);
-    }
-    function drink() {
-      if (hero.potions && hero.hp < hero.max) {
-        hero.potions--;
-        hero.hp = Math.min(hero.max, hero.hp + 45);
-        burst(hero, "#74ff91", 24);
-      } else message(hero.potions ? "Already at full health" : "No potions left");
-    }
-    function fire(a, angle, bad = false) {
-      shots.push({
-        x: a.x,
-        y: a.y,
-        vx: Math.cos(angle) * (bad ? 175 : 480),
-        vy: Math.sin(angle) * (bad ? 175 : 480),
-        bad,
-        life: 1.9,
-      });
-    }
-    let lastScan = "",
-      swing = 0,
-      queuedSlash = false,
-      queuedSpell = false;
-    // Resolve input, attacks, monster pursuit, projectiles and traps in simulation time.
-    function update(dt) {
-      let h = hero;
-      clock += dt;
-      ttl -= dt;
-      flash -= dt;
-      slash -= dt;
-      h.cd -= dt;
-      h.hurt -= dt;
-      h.cast -= dt;
-      h.mp = Math.min(60, h.mp + dt * 6);
-      let dx = +(keys.KeyD || keys.ArrowRight || 0) - (keys.KeyA || keys.ArrowLeft || 0),
-        dy = +(keys.KeyS || keys.ArrowDown || 0) - (keys.KeyW || keys.ArrowUp || 0),
-        speed = (215 * dt) / (Math.hypot(dx, dy) || 1);
-      move(h, dx * speed, dy * speed);
-      if (lastScan !== at(h) || Math.floor(clock * 10) !== Math.floor((clock - dt) * 10)) {
-        scan();
-        lastScan = at(h);
-      }
-      if ((queuedSlash || keys.KeyJ || keys.mouse) && h.cd <= 0) {
-        h.cd = 0.33;
-        slash = 0.21;
-        swing = aim;
-        for (let a of mobs)
-          if (
-            dist(a, h) < 108 &&
-            clear(h, a) &&
-            (dist(a, h) < 44 || Math.cos(Math.atan2(a.y - h.y, a.x - h.x) - aim) > 0.15)
-          )
-            damage(a, h.power);
-      }
-      if ((queuedSpell || keys.Space || keys.KeyK) && h.cast <= 0 && h.mp >= 15) {
-        h.cast = 0.45;
-        h.mp -= 15;
-        fire(h, aim);
-        burst(h, aqua, 6);
-      }
-      queuedSlash = queuedSpell = false;
-      for (let a of mobs) {
-        a.hit -= dt;
-        a.cd -= dt;
-        if (a.hp <= 0 || !path.has(at(a))) continue;
-        let d = dist(a, h),
-          boss = a.type === "boss",
-          direct = clear(a, h);
-        if (d > 420 && !a.alert) continue;
-        a.alert = true;
-        if (direct && a.cd <= 0 && (d < 46 || (boss && d < 380))) {
-          a.cd = boss ? 1.45 : 1.1;
-          if (boss)
-            for (let j = -2; j <= 2; j++) fire(a, Math.atan2(h.y - a.y, h.x - a.x) + j * 0.23, true);
-          if (d < 46) damage(h, boss ? 20 : a.type === "slime" ? 7 : 11);
-        } else if (d > 34) {
-          let target = direct ? h : path.get(at(a)),
-            ang = Math.atan2(target.y - a.y, target.x - a.x),
-            v = dt * { bone: 66, gob: 93, slime: 52, boss: 60 }[a.type];
-          move(a, v * Math.cos(ang), v * Math.sin(ang));
-        }
-        for (let b of mobs)
-          if (a !== b && dist(a, b) < 37) move(a, (a.x - b.x) * dt * 2, (a.y - b.y) * dt * 2);
-      }
-      for (let a of shots) {
-        a.life -= dt;
-        a.x += a.vx * dt;
-        a.y += a.vy * dt;
-        if (!open(cell(a.x), cell(a.y))) a.life = 0;
-        else
-          for (let b of a.bad ? [h] : mobs)
-            if (b.hp > 0 && dist(a, b) < 27) {
-              damage(b, a.bad ? 13 : 48);
-              a.life = 0;
-              break;
-            }
-        if (a.life <= 0) burst(a, a.bad ? "#ce80ff" : aqua);
-      }
-      if (clock % 2.5 > 1.6 && spikes.some(([x, y]) => id(x, y) === at(h))) damage(h, 12);
-      mobs = mobs.filter((a) => a.hp > 0);
-      shots = shots.filter((a) => a.life > 0);
-      for (let p of fx) {
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
-        p.life -= dt;
-      }
-      fx = fx.filter((p) => p.life > 0);
-    }
-    // Stonework uses coordinate noise so chips and cracks stay fixed as the camera moves.
-    function noise(x, y) {
-      let n = Math.sin(x * 123.4 + y * 432.7) * 9876;
-      return n - Math.floor(n);
-    }
-    function tile(i, j) {
-      let x = i * T - 25,
-        y = j * T - 25,
-        n = noise(i, j);
-      if (!floor.has(id(i, j))) {
-        box(x, y, 50, 50, "#191925");
-        for (let k = 0; k < 2; k++) {
-          let v = y + 25 * k;
-          box(x + 1, v + 1, 48, 22, k ? "#393444" : "#484258");
-          box(x + 1, v + 1, 48, 4, k ? "#565064" : "#746b80");
-          box(x + 2, v + 18, 46, 5, "#282533");
-          box(x + 2, v + 6, 4, 10, "#534c60");
-        }
-        return;
-      }
-      box(x, y, 50, 50, "#211e30");
-      box(x + 1, y + 1, 48, 47, ["#454355", "#514c61", "#47475d", "#4c495e"][Math.floor(n * 4)]);
-      box(x + 3, y + 1, 43, 2, "#ffffff1e");
-      box(x + 1, y + 4, 2, 40, "#ffffff12");
-      box(x + 3, y + 45, 44, 3, "#15112840");
-      for (let k = 0; k < 7; k++)
-        box(
-          x + 4 + noise(i + k, j) * 36,
-          y + 5 + noise(j - k, i) * 34,
-          3 + (k % 4),
-          2 + (k % 2),
-          k % 2 ? "#18152a33" : "#ffffff10",
-        );
-      if (n > 0.78) line([x + 9, y, x + 18, y + 12, x + 14, y + 18, x + 27, y + 26], "#2f2a40");
-      if (!floor.has(id(i, j - 1))) box(x, y, 50, 14, "#100b2077");
-      if (Math.abs(i) <= 1 && Math.abs(j) <= 5) {
-        box(x, y, 50, 50, "#762239");
-        box(x, y + 2, 50, 2, "#942b41");
-        if (i) {
-          let u = x + (i < 0 ? 5 : 43);
-          box(u, y, 3, 50, "#db8446");
-          box(u - i * 10, y, 2, 50, "#b2583b");
-          diamond(u - i * 5, y + 25, 5, gold);
-        } else diamond(x + 25, y + 25, 13, "#9b3148");
-      }
-    }
-    function column(i, j) {
-      let x = i * T,
-        y = j * T;
-      box(x - 29, y - 16, 62, 50, "#100d2077");
-      for (let [v, w, h] of [
-        [-4, 55, 27],
-        [-52, 42, 56],
-        [-72, 56, 23],
-      ]) {
-        box(x - w / 2 - 3, y + v - 3, w + 6, h + 6, ink);
-        box(x - w / 2, y + v, w, h, "#494055");
-        box(x - w / 2, y + v, w, 6, "#897687");
-        box(x - w / 2 + 3, y + v + 7, 6, h - 8, "#695a70");
-        box(x + w / 2 - 9, y + v + 6, 8, h - 6, "#322d43");
-      }
-      box(x - 25, y - 71, 50, 13, "#64596d");
-      box(x - 6, y - 25, 12, 28, ink);
-      box(x - 3, y - 22, 6, 20, "#a35b32");
-      box(x - 12, y - 24, 24, 7, gold);
-      let f = Math.sin(time * 9 + i) * 4;
-      glow(x, y - 30, 110, "#ff6e1766");
-      glow(x, y - 30, 53, "#ff9500cc");
-      line(
-        [
-          x - 9,
-          y - 24,
-          x - 13,
-          y - 42,
-          x - 6,
-          y - 38,
-          x + f,
-          y - 62 + f,
-          x + 13,
-          y - 38,
-          x + 8,
-          y - 23,
-        ],
-        "#ff6412",
-        1,
-        true,
-      );
-      line([x - 7, y - 24, x + f, y - 49, x + 7, y - 24], "#ffec54", 1, true);
-      box(x - 3, y - 34, 6, 10, "#fffcc0");
-      for (let k = 0; k < 6; k++) {
-        let t = (time * 31 + k * 11) % 65;
-        box(x + Math.sin(t * 0.1 + k) * 13, y - 36 - t, 3, 3, gold);
-      }
-    }
-    function banner(x, y) {
-      line([x - 21, y, x + 21, y, x + 21, y + 53, x, y + 73, x - 21, y + 53], "#651a35", 1, true);
-      box(x - 16, y, 32, 52, "#a72b40");
-      box(x - 26, y, 52, 5, gold);
-      diamond(x, y + 33, 12, gold);
-      diamond(x, y + 33, 7, "#992039");
-      box(x - 2, y + 12, 4, 44, gold);
-    }
-    function sigil() {
-      ring(0, 0, 81, "#271629", 6);
-      ring(0, 0, 78, "#df9552", 2);
-      ring(0, 0, 65, "#c67747");
-      for (let i = 0; i < 16; i++) {
-        c.save();
-        c.rotate((i * pi) / 8);
-        diamond(0, 72, i % 4 ? 3 : 8, gold);
-        if (!(i % 2)) line([-23, 43, 0, 62, 23, 43], "#e59b51");
-        c.restore();
-      }
-    }
-    function actor(a) {
-      let x = a.x,
-        y = a.y,
-        bob = Math.round(Math.sin(time * 4 + x) * 2),
-        boss = a.type === "boss",
-        h = a === hero;
-      c.fillStyle = "#100d20aa";
-      c.beginPath();
-      c.ellipse(x, y + 18, boss ? 41 : 25, 10, 0, 0, tau);
-      c.fill();
-      if (h) {
-        glow(x, y, 90, "#36caff66");
-        diamond(x, y - 54 + bob, 7, ivory);
-        diamond(x, y - 54 + bob, 4, aqua);
-      }
-      let size = h ? 4 : boss ? 7 : a.type === "bone" ? 3.5 : 4;
-      sprite(h ? "knight" : a.type, x, y + bob - (h ? 9 : boss ? 22 : 5), size);
-      if (h) {
-        c.save();
-        c.translate(x, y);
-        c.rotate((slash > 0 ? swing + 1.2 - slash * 12 : aim) + 0.65);
-        sprite("sword", 34, -32, 3);
-        c.restore();
-        if (slash > 0) {
-          c.beginPath();
-          c.arc(x, y, 88, swing - 1.4, swing + 1.4);
-          c.strokeStyle = aqua;
-          c.lineWidth = slash * 40;
-          c.stroke();
-        }
-      } else {
-        if (a.type === "bone" || a.type === "gob") sprite("sword", x + 22, y, 2);
-        let w = boss ? 96 : 42,
-          v = y - (boss ? 85 : 45);
-        box(x - w / 2 - 2, v - 2, w + 4, 9, ink);
-        box(x - w / 2, v, w, 5, "#592035");
-        box(x - w / 2, v, (w * a.hp) / a.max, 5, "#ff5155");
-        if (boss) label("THE WARDEN", x, v - 9, 14, gold);
-        if (a.hit > 0) glow(x, y, 45, "#ffffffba");
-      }
-    }
-    function world() {
-      box(0, 0, W, H, "#0c0c19");
-      camX = Math.round(W / 2 - hero.x);
-      camY = Math.round(H / 2 - hero.y);
-      c.save();
-      c.translate(camX, camY);
-      let X = cell(hero.x),
-        Y = cell(hero.y);
-      for (let i = X - 13; i <= X + 13; i++)
-        for (let j = Y - 12; j <= Y + 12; j++) {
-          let k = id(i, j);
-          if (!seen.has(k)) continue;
-          tile(i, j);
-          if (!visible.has(k)) box(i * T - 25, j * T - 25, T, T, "#0b091bca");
-        }
-      if (visible.has("0,0")) sigil();
-      for (let r of rooms)
-        for (let s of [-1, 1])
-          if (visible.has(id(r.x + 3 * s, r.y - r.h))) banner((r.x + 3 * s) * T, (r.y - r.h) * T - 42);
-      for (let [i, j] of spikes)
-        if (visible.has(id(i, j))) {
-          let x = i * T,
-            y = j * T;
-          box(x - 20, y - 20, 40, 40, ink);
-          edge(x - 20, y - 20, 40, 40, "#bf5e42", 2);
-          for (let u = -1; u <= 1; u++)
-            for (let v = -1; v <= 1; v++) {
-              let a = x + u * 12,
-                b = y + v * 12;
-              line(
-                [a - 5, b + 4, a, b - (clock % 2.5 > 1.6 ? 19 : 4), a + 5, b + 4],
-                clock % 2.5 > 1.2 ? "#ff5344" : "#ac8990",
-                1,
-                true,
-              );
-            }
-        }
-      box(-camX, -camY, W, H, "#110b2c50");
-      for (let [i, j] of lamps)
-        if (seen.has(id(i, j))) {
-          glow(i * T, j * T, 230, "#ff751c61");
-          column(i, j);
-        }
-      for (let a of items)
-        if (visible.has(at(a))) {
-          let x = a.x,
-            y = a.y + 4 * Math.sin(time * 3 + x),
-            color = { sword: aqua, potion: "#ff4769", coin: "#ffbf21" }[a.type];
-          glow(x, y, 51, color + "a0");
-          for (let i = 0; i < 4; i++)
-            diamond(x + Math.sin(i * 17 + x) * 19, y + 14 - ((time * 19 + i * 11) % 48), 2, color);
-          if (a.type === "coin") {
-            sprite("coin", x - 8, y + 4, 2);
-            sprite("coin", x + 7, y + 5, 2);
-          }
-          sprite(a.type, x, y - (a.type === "coin" ? 6 : 0), 3);
-        }
-      for (let a of [...mobs, hero].sort((a, b) => a.y - b.y))
-        if (a === hero || visible.has(at(a))) actor(a);
-      for (let a of shots) {
-        glow(a.x, a.y, 44, a.bad ? "#bb41ff" : aqua);
-        diamond(a.x, a.y, 9, ivory);
-      }
-      for (let p of fx)
-        if (p.text) label(p.text, p.x, p.y, 21, p.color);
-        else box(p.x, p.y, 5, 5, p.color);
-      c.restore();
-      let g = c.createRadialGradient(W / 2, H / 2, 180, W / 2, H / 2, Math.max(590, H * 0.84));
-      g.addColorStop(0, "#07061900");
-      g.addColorStop(0.64, "#06051a35");
-      g.addColorStop(1, "#060510f9");
-      box(0, 0, W, H, g);
-      if (flash > 0) box(0, 0, W, H, "#ee263531");
-    }
-    // Brass-edged HUD, chart and quick slots.
-    function panel(x, y, w, h) {
-      box(x, y, w, h, "#0e0e1bf5");
-      edge(x, y, w, h, "#ad8050", 2);
-      edge(x + 4, y + 4, w - 8, h - 8, "#49374a");
-      for (let a of [x, x + w]) for (let b of [y, y + h]) diamond(a, b, 4, gold);
-    }
-    function meter(x, y, w, value, max, color, title) {
-      box(x, y, w, 18, "#392438");
-      box(x, y, (w * Math.max(value, 0)) / max, 18, color);
-      box(x, y, w, 3, "#ffffff35");
-      edge(x, y, w, 18, "#080917", 2);
-      label(title, x + 6, y + 14, 13, ivory, "monospace", "left");
-      label(
-        Math.ceil(Math.max(value, 0)) + " / " + max,
-        x + w - 6,
-        y + 14,
-        13,
-        ivory,
-        "monospace",
-        "right",
-      );
-    }
-    function chart() {
-      let x = W - 202,
-        y = 22;
-      panel(x, y, 180, 137);
-      label("HOLLOW KEEP", x + 90, y + 21, 14, gold);
-      for (let k of floor) {
-        let [i, j] = k.split(",").map(Number);
-        if (
-          !seen.has(k) &&
-          !rooms.some((r) => r.boss && Math.abs(i - r.x) <= r.w && Math.abs(j - r.y) <= r.h)
-        )
-          continue;
-        box(
-          x + 90 + i * 2.25,
-          y + 77 + j * 2.25,
-          2.5,
-          2.5,
-          seen.has(k) ? (visible.has(k) ? "#b99a72" : "#645566") : "#392440",
-        );
-      }
-      for (let a of mobs)
-        if (visible.has(at(a)) || a.type === "boss")
-          diamond(
-            x + 91 + (a.x / T) * 2.25,
-            y + 78 + (a.y / T) * 2.25,
-            a.type === "boss" ? 5 : 2,
-            a.type === "boss" ? "#dd85ff" : "#ff3b46",
-          );
-      diamond(x + 91 + (hero.x / T) * 2.25, y + 78 + (hero.y / T) * 2.25, 5, aqua);
-    }
-    function hud() {
-      let h = hero,
-        x = W / 2,
-        y = H / 2;
-      panel(22, 22, 287, 100);
-      box(33, 33, 65, 66, "#213352");
-      edge(33, 33, 65, 66, "#77573f");
-      sprite("knight", 65, 69, 3.5);
-      label("LV " + h.level, 65, 114, 14, gold);
-      meter(109, 34, 187, h.hp, h.max, "#cf3246", "HP");
-      meter(109, 58, 187, h.mp, 60, "#2578de", "MP");
-      box(109, 85, 187, 5, "#403342");
-      box(109, 85, (187 * h.xp) / 100, 5, gold);
-      label("XP " + h.xp + "/100", 109, 111, 13, gold, "monospace", "left");
-      sprite("coin", 256, 106, 2);
-      label(h.gold, 272, 111, 14, gold, "monospace", "left");
-      chart();
-      if (inventory) {
-        panel(W - 203, H - 202, 181, 127);
-        label("INVENTORY  [I]", W - 112, H - 180, 14, gold);
-        for (let i = 0; i < 8; i++) {
-          let a = W - 191 + (i % 4) * 40,
-            b = H - 171 + Math.floor(i / 4) * 42;
-          box(a, b, 37, 37, "#232031");
-          edge(a, b, 37, 37, i < 3 ? "#96704a" : "#443948");
-          if (i < 3) sprite(["sword", "spell", "potion"][i], a + 18, b + 18, i ? 3 : 2.5);
-        }
-        label(h.potions, W - 78, H - 136, 13);
-        label("ATK " + h.power, W - 152, H - 105, 12, gold);
-        label("Q Heal", W - 73, H - 105, 12, ivory);
-      }
-      box(0, H - 54, W, 54, "#0b0b17ef");
-      box(0, H - 54, W, 1, "#755637");
-      let controls = [
-        ["WASD / ↑←↓→", "Move"],
-        ["MOUSE", "Aim"],
-        ["LMB / J", "Slash"],
-        ["K / SPACE", "Spell"],
-        ["E", "Take"],
-        ["Q", "Heal"],
-        ["I", "Inventory"],
-      ];
-      let pos = x - 520;
-      for (let [key, desc] of controls) {
-        let w = key.length * 8 + 17;
-        box(pos, H - 39, w, 25, "#292536");
-        edge(pos, H - 39, w, 25, "#776149");
-        label(key, pos + w / 2, H - 22, 13, gold);
-        label(desc, pos + w + 9, H - 21, 14, ivory, "sans-serif", "left");
-        pos += w + desc.length * 8 + 32;
-      }
-      if (mode === "intro") {
-        glow(x, 38, 235, "#070612ef");
-        c.save();
-        c.shadowBlur = 9;
-        c.shadowColor = "#000";
-        label("EMBERFALL", x, 70, 61, "#ffda91", "Georgia, serif");
-        c.restore();
-        for (let s of [-1, 1]) {
-          line([x + s * 119, 96, x + s * 187, 96], gold, 1);
-          diamond(x + s * 119, 96, 4, gold);
-        }
-        label("T H E   H O L L O W   K E E P", x, 100, 12, ivory);
-        button("ENTER DUNGEON", H - 161);
-        label("Press Enter or click to begin", x, H - 85, 15, ivory);
-      } else if (mode === "play") {
-        label("◆  Defeat the Warden  ◆", x, 42, 17, gold, "Georgia, serif");
-        let pick = nearest();
-        if (pick || ttl > 0) {
-          panel(x - 151, H - 118, 302, 39);
-          label(
-            pick
-              ? "[E] Take " + { coin: "gold", potion: "potion", sword: "blade  +5 ATK" }[pick.type]
-              : notice,
-            x,
-            H - 93,
-            15,
-          );
-        }
-      } else {
-        box(0, 0, W, H, "#080610ac");
-        panel(x - 260, y - 126, 520, 252);
-        label(mode === "won" ? "VICTORY" : "GAME OVER", x, y - 55, 48, gold, "Georgia, serif");
-        label(
-          "Level " + h.level + "   •   " + h.gold + " gold   •   " + Math.floor(clock) + " seconds",
-          x,
-          y - 6,
-          16,
-        );
-        button("PLAY AGAIN", y + 31);
-      }
-    }
-    function button(title, y) {
-      let x = W / 2;
-      glow(x, y + 27, 152, "#ffa92d30");
-      panel(x - 150, y, 300, 54);
-      box(x - 144, y + 6, 288, 42, "#6d3224");
-      edge(x - 144, y + 6, 288, 42, gold);
-      for (let s of [-1, 1]) diamond(x + s * 123, y + 27, 5, gold);
-      label(title, x, y + 35, 21, ivory, "Georgia, serif");
-    }
-    // Input and animation loop. The attract scene animates with simulation paused.
-    function begin() {
-      if (mode !== "intro") start();
-      mode = "play";
-    }
-    onkeydown = (e) => {
-      if (e.repeat) return;
-      if (mode !== "play") {
-        if (e.code === "Enter" || (mode === "intro" && /^(Key[WASDJK]|Arrow|Space)/.test(e.code)))
-          begin();
-        else return;
-      }
-      keys[e.code] = true;
-      if (e.code === "KeyJ") queuedSlash = true;
-      if (e.code === "Space" || e.code === "KeyK") queuedSpell = true;
-      if (e.code === "KeyE") pickup();
-      if (e.code === "KeyQ") drink();
-      if (e.code === "KeyI") inventory = !inventory;
-    };
-    onkeyup = (e) => (keys[e.code] = false);
-    onblur = () => Object.keys(keys).forEach((k) => (keys[k] = false));
-    onmousemove = (e) => {
-      aim = Math.atan2(e.clientY - innerHeight / 2, e.clientX - innerWidth / 2);
-    };
-    onmousedown = (e) => {
-      if (e.button !== 0) return;
-      if (mode !== "play") {
-        begin();
-        return;
-      }
-      if (
-        inventory &&
-        Math.abs(e.clientX / zoom - W + 93) < 20 &&
-        Math.abs(e.clientY / zoom - H + 153) < 20
-      ) {
-        drink();
-        return;
-      }
-      onmousemove(e);
-      queuedSlash = keys.mouse = true;
-    };
-    onmouseup = () => (keys.mouse = false);
-    let previous = 0;
-    function frame(ms) {
-      time = ms / 1000;
-      let dt = Math.min(0.033, time - previous);
-      previous = time;
-      if (mode === "play") update(dt);
-      world();
-      hud();
-      requestAnimationFrame(frame);
-    }
-    start();
-    requestAnimationFrame(frame);
-  </script>
+    return;
+  }
+  const intro=phase==="intro",stairs=phase==="stairs";
+  if(intro){
+    halo(x,12,262,"#080714");
+    text("EMBERFALL",x,80,67,gold,"Georgia");
+    text("T H E   H O L L O W   K E E P",x,112,14);
+    for(const s of [-1,1]) gem(x+s*158,107,4,gold);
+  }else{
+    rect(0,0,width,height,"#060413b5");
+    panel(x-280,y-147,560,294);
+    text({stairs:"Sentinel fallen",dead:"You fell",won:"Keep reclaimed"}[phase],x,y-74,45,gold,"Georgia");
+    text(stairs?"Health and mana restored on descent":h.kills+" kills   •   "+h.coins+" gold   •   Level "+h.rank,x,y-23,17);
+  }
+  const top=intro?height-171:y+12;
+  panel(x-151,top,302,60);
+  rect(x-144,top+7,288,46,"#662334");
+  text(intro?"ENTER DUNGEON":stairs?"DESCEND TO II":"PLAY AGAIN",x,top+38,23,gold,"Georgia");
+  text("Press Enter or click",x,top+85,15);
+}
+function advance(){
+  if(phase==="stairs") descend(2);
+  else if(phase!=="intro") restart();
+  phase="play";
+  held.clear();
+  taps.clear();
+}
+window.onkeydown=e=>{
+  if(e.repeat) return;
+  if(phase!=="play"){
+    if(e.code==="Enter"||(phase==="intro"&&/^(Key[WASDJK]|Arrow|Space)/.test(e.code))) advance();
+    else return;
+  }
+  held.add(e.code);
+  taps.add(e.code);
+};
+window.onkeyup=e=>held.delete(e.code);
+window.onblur=()=>{held.clear();taps.clear()};
+window.onmousemove=e=>{aim=Math.atan2(e.clientY-innerHeight/2,e.clientX-innerWidth/2)};
+window.onmousedown=e=>{
+  if(e.button!==0) return;
+  if(phase!=="play") return advance();
+  if(inventory&&Math.abs(e.clientX/scale-width+60)<22&&Math.abs(e.clientY/scale-height+133)<22)
+    return heal();
+  window.onmousemove(e);
+  held.add("mouse");
+  taps.add("mouse");
+};
+window.onmouseup=()=>held.delete("mouse");
+function frame(ms){
+  now=ms/1000;
+  const dt=Math.min(.033,now-last);
+  last=now;
+  if(phase==="play") update(dt);
+  dungeon();
+  hud();
+  requestAnimationFrame(frame);
+}
+restart();
+requestAnimationFrame(frame);
+</script>
+</body>
 </html>

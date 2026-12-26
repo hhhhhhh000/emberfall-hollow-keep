@@ -6,7 +6,9 @@
 
 Open **game/index.html** directly in a desktop browser. The entire game runs locally with no server, build, libraries, downloads or network access.
 
-Defeat the Warden in the room marked by a purple diamond. The opening scene animates while enemies wait for you to start. Each new run generates a fresh nine-room keep around the same starting encounter.
+Clear two randomized nine-room floors. Follow the purple diamond to the Sentinel in the High Keep. Press Enter or click after the fight to descend into the Deep Vault with full health and mana. You keep your equipment, gold and levels. Defeat the Warden there to win.
+
+Watch for dotted red lines. Seers and bosses lock their aim before firing, giving you time to sidestep. The Warden widens its volley below half health. Flickering amber and blue braziers distinguish the floors. All cues are visual and the game is silent.
 
 ## Controls
 
@@ -27,12 +29,11 @@ Hold an attack to repeat it. Mana regenerates. Blades permanently add five attac
 
 The inline script in **game/index.html** uses vanilla JavaScript and the Canvas 2D API.
 
-- **art / sprite** encode original pixel art as palette indices. The renderer draws outlines before filling pixels.
-- **start** carves a randomized spanning tree of rooms with extra central connections, then places pillars, traps, treasure and enemies.
-- **scan / clear / move** build a shared breadth-first path field, trace visibility rays, retain explored tiles for the map and handle solid terrain.
-- **update / damage / fire** simulate pursuit, melee, projectiles, timed traps, drops, XP, damage numbers and particles. Skeletons, goblins and slimes differ in speed, toughness and damage.
-- **world / tile / column** draw coordinate-seeded stonework, animated torches, glowing items, characters, misty darkness and the vignette.
-- **hud / chart** render stats, quick slots, explored terrain, controls and end screens. **frame** separates animation time from active gameplay.
+- **descend / chamber / corridor** generate connected rooms, traps, loot and encounters.
+- **explore / sight / walk** handle navigation, visibility and collision.
+- **update / pursue / harm** manage combat, attack warnings, rewards and floor outcomes.
+- **patterns / icon / dungeon / brazier** draw pixel art, masonry and animated lighting.
+- **hud / map / equipment** display the floor objective, enemy markers, stats and controls.
 
 ## Reproduce the submission
 
